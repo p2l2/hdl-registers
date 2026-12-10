@@ -27,10 +27,13 @@
 #include <string.h>
 #include <sys/types.h>
 
+typedef int8_t s8;
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef int32_t s32;
-typedef int64_t s64;
+// Like in the kernel: 64-bit types are "long long" on all architectures.
+typedef long long s64;
+typedef unsigned long long u64;
 
 #define __iomem
 #define GFP_KERNEL 0
@@ -70,6 +73,23 @@ static inline void *dev_get_drvdata(struct device *dev)
 }
 
 #define sysfs_emit(buf, ...) sprintf(buf, __VA_ARGS__)
+#define sysfs_emit_at(buf, at, ...) sprintf((buf) + (at), __VA_ARGS__)
+
+// Like the kernel function: Equal, except for one optional trailing newline on either string.
+static inline bool sysfs_streq(const char *s1, const char *s2)
+{
+  while (*s1 && *s1 == *s2) {
+    s1++;
+    s2++;
+  }
+  if (*s1 == *s2)
+    return true;
+  if (!*s1 && *s2 == '\n' && !s2[1])
+    return true;
+  if (*s1 == '\n' && !s1[1] && !*s2)
+    return true;
+  return false;
+}
 #define dev_err(dev, ...) ((void)(dev))
 
 // ---------------------------------------------------------------------------

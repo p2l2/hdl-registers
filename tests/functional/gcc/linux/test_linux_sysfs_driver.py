@@ -23,7 +23,12 @@ import pytest
 from tsfpga.system_utils import create_file, run_command
 
 from hdl_registers import HDL_REGISTERS_TESTS
-from hdl_registers.field.numerical_interpretation import Signed, UnsignedFixedPoint
+from hdl_registers.constant.bit_vector_constant import UnsignedVector
+from hdl_registers.field.numerical_interpretation import (
+    Signed,
+    SignedFixedPoint,
+    UnsignedFixedPoint,
+)
 from hdl_registers.generator.linux.makefile import LinuxSysfsMakefileGenerator
 from hdl_registers.generator.linux.sysfs_driver import LinuxSysfsDriverGenerator
 from hdl_registers.parser.toml import from_toml
@@ -42,6 +47,7 @@ KERNEL_HEADERS = [
     "module",
     "mutex",
     "platform_device",
+    "string",
     "sysfs",
 ]
 
@@ -57,6 +63,11 @@ def get_register_list() -> RegisterList:
     4 irq (r_wpulse):      x[0], y[1]
     5 channel_0_gain (r_w): value[7:0] (default 7)
     6 channel_1_gain (r_w): value[7:0] (default 7)
+    7 fixed (r_w):         sfix[7:0] (sfixed 3 downto -4), scaled[13:8] (ufixed 7 downto 2),
+                           mode[15:14] (enumeration slow/medium/fast)
+    8 fine (r_w):          value[23:0] (ufixed -1 downto -24)
+
+    Plus one constant of each type.
     """
     register_list = RegisterList(name="test")
 
@@ -108,6 +119,46 @@ def get_register_list() -> RegisterList:
     gain = channel.append_register(name="gain", mode=REGISTER_MODES["r_w"], description="")
     gain.append_integer(name="value", description="", min_value=0, max_value=255, default_value=7)
 
+    fixed = register_list.append_register(name="fixed", mode=REGISTER_MODES["r_w"], description="")
+    fixed.append_bit_vector(
+        name="sfix",
+        description="",
+        width=8,
+        default_value="00000000",
+        numerical_interpretation=SignedFixedPoint(max_bit_index=3, min_bit_index=-4),
+    )
+    fixed.append_bit_vector(
+        name="scaled",
+        description="",
+        width=6,
+        default_value="000000",
+        numerical_interpretation=UnsignedFixedPoint(max_bit_index=7, min_bit_index=2),
+    )
+    fixed.append_enumeration(
+        name="mode",
+        description="",
+        elements={"slow": "", "medium": "", "fast": ""},
+        default_value="medium",
+    )
+
+    fine = register_list.append_register(name="fine", mode=REGISTER_MODES["r_w"], description="")
+    fine.append_bit_vector(
+        name="value",
+        description="",
+        width=24,
+        default_value="0" * 24,
+        numerical_interpretation=UnsignedFixedPoint(max_bit_index=-1, min_bit_index=-24),
+    )
+
+    register_list.add_constant(name="answer", value=42, description="")
+    register_list.add_constant(name="negative", value=-8, description="")
+    register_list.add_constant(name="enabled", value=True, description="")
+    register_list.add_constant(name="rate", value=3.5, description="")
+    register_list.add_constant(name="greeting", value='say "hi" \\ 20\u00b0C', description="")
+    register_list.add_constant(
+        name="address", value=UnsignedVector("0x8_0000_0000"), description=""
+    )
+
     return register_list
 
 
@@ -118,13 +169,32 @@ static u32 regs[HDLR_NUM_REGS];
 static struct platform_device pdev;
 
 #define NUM_ATTRIBUTES (sizeof(hdlr_attributes) / sizeof(hdlr_attributes[0]))
+#define NUM_CONSTANTS (sizeof(hdlr_constants) / sizeof(hdlr_constants[0]))
+
+static struct hdlr_attribute *find_in(struct hdlr_attribute *table, size_t num, const char *name)
+{
+  for (size_t i = 0; i < num; i++)
+    if (strcmp(table[i].dev_attr.attr.name, name) == 0)
+      return &table[i];
+  return NULL;
+}
 
 static struct hdlr_attribute *find(const char *name)
 {
-  for (size_t i = 0; i < NUM_ATTRIBUTES; i++)
-    if (strcmp(hdlr_attributes[i].dev_attr.attr.name, name) == 0)
-      return &hdlr_attributes[i];
-  return NULL;
+  return find_in(hdlr_attributes, NUM_ATTRIBUTES, name);
+}
+
+static struct hdlr_attribute *find_constant(const char *name)
+{
+  return find_in(hdlr_constants, NUM_CONSTANTS, name);
+}
+
+static const char *show(struct hdlr_attribute *a)
+{
+  static char buf[4096];
+  assert(a && a->dev_attr.show);
+  assert(a->dev_attr.show(&pdev.dev, &a->dev_attr, buf) == (ssize_t)strlen(buf));
+  return buf;
 }
 
 static const char *rd(const char *name)
@@ -152,6 +222,18 @@ static ssize_t wr(const char *name, const char *value)
   } while (0)
 
 #define CHECK_WR(name, value) assert(wr(name, value) == (ssize_t)strlen(value))
+
+#define CHECK_CONSTANT(name, expected)                                                \
+  do {                                                                              \
+    if (strcmp(show(find_constant(name)), expected "\n") != 0) {                    \
+      fprintf(stderr, "%s: got '%s', expected '%s'\n", name, show(find_constant(name)), \
+              expected);                                                            \
+      exit(1);                                                                      \
+    }                                                                               \
+  } while (0)
+
+// Field value of the given register bits.
+#define BITS(reg, high, low) ((regs[reg] >> (low)) & ((1u << ((high) - (low) + 1)) - 1))
 
 static void test_probe(void)
 {
@@ -181,10 +263,19 @@ static void test_attribute_set(void)
   assert(find("status_value")->dev_attr.store == NULL);
   assert(find("irq")->dev_attr.attr.mode == 0644);
 
-  // Field types that are not supported yet have no attribute.
+  // All field types have an attribute.
   assert(find("conf_level") != NULL);
-  assert(find("conf_color") == NULL);
-  assert(find("conf_gain") == NULL);
+  assert(find("conf_color") != NULL);
+  assert(find("conf_gain") != NULL);
+
+  // Element list of enumerations: read-only, also for write-only registers.
+  assert(find("conf_color_available")->dev_attr.attr.mode == 0444);
+  assert(find("conf_color_available")->dev_attr.store == NULL);
+
+  // Constants are read-only, in a separate group.
+  assert(find_constant("answer")->dev_attr.attr.mode == 0444);
+  assert(find_constant("answer")->dev_attr.store == NULL);
+  assert(find("answer") == NULL);
 
   // Register arrays are flattened.
   assert(find("channel_0_gain") != NULL);
@@ -192,11 +283,17 @@ static void test_attribute_set(void)
 
   // Attribute list is complete and NULL-terminated.
   for (size_t i = 0; i < NUM_ATTRIBUTES; i++)
-    assert(hdlr_attrs[i] == &hdlr_attributes[i].dev_attr.attr);
-  assert(hdlr_attrs[NUM_ATTRIBUTES] == NULL);
+    assert(hdlr_attributes_attrs[i] == &hdlr_attributes[i].dev_attr.attr);
+  assert(hdlr_attributes_attrs[NUM_ATTRIBUTES] == NULL);
+  for (size_t i = 0; i < NUM_CONSTANTS; i++)
+    assert(hdlr_constants_attrs[i] == &hdlr_constants[i].dev_attr.attr);
+  assert(hdlr_constants_attrs[NUM_CONSTANTS] == NULL);
 
   assert(strcmp(hdlr_group.name, "regs") == 0);
-  assert(hdlr_groups[0] == &hdlr_group && hdlr_groups[1] == NULL);
+  assert(strcmp(hdlr_constants_group.name, "constants") == 0);
+  assert(hdlr_groups[0] == &hdlr_group);
+  assert(hdlr_groups[1] == &hdlr_constants_group);
+  assert(hdlr_groups[2] == NULL);
   assert(strcmp(hdlr_of_match[0].compatible, "COMPATIBLE") == 0);
   assert(strcmp(hdlr_driver.driver.name, "test_sysfs") == 0);
 }
@@ -325,6 +422,128 @@ static void test_register_array(void)
   assert(wr("channel_0_gain_value", "256") == -ERANGE);
 }
 
+static void test_enumeration(void)
+{
+  regs[0] = 0;
+  CHECK_RD("conf_color", "red");
+  CHECK_WR("conf_color", "green\n");
+  assert(regs[0] == (1u << 21));
+  CHECK_RD("conf_color", "green");
+  CHECK_RD("conf_color_available", "red green");
+
+  assert(wr("conf_color", "blue") == -EINVAL);
+  assert(wr("conf_color", "gree") == -EINVAL);
+  assert(wr("conf_color", "greenx") == -EINVAL);
+  assert(wr("conf_color", "1") == -EINVAL);
+  assert(regs[0] == (1u << 21));
+
+  // The hardware value 3 is not an element: shown as number.
+  regs[7] = 3u << 14;
+  CHECK_RD("fixed_mode", "3");
+  CHECK_WR("fixed_mode", "fast");
+  assert(BITS(7, 15, 14) == 2);
+  CHECK_RD("fixed_mode", "fast");
+  CHECK_RD("fixed_mode_available", "slow medium fast");
+}
+
+static void test_fixed_point(void)
+{
+  // ufixed(1 downto -4): 0 .. 3.9375 in steps of 0.0625.
+  regs[0] = 0;
+  CHECK_WR("conf_gain", "2.5");
+  assert(BITS(0, 27, 22) == 40);
+  CHECK_RD("conf_gain", "2.5");
+  CHECK_WR("conf_gain", "3.9375");
+  CHECK_RD("conf_gain", "3.9375");
+  CHECK_WR("conf_gain", "0");
+  CHECK_RD("conf_gain", "0.0");
+  CHECK_WR("conf_gain", ".0625\n");
+  CHECK_RD("conf_gain", "0.0625");
+  CHECK_WR("conf_gain", "+3.");
+  CHECK_RD("conf_gain", "3.0");
+
+  // Rounding to the nearest step, ties away from zero.
+  CHECK_WR("conf_gain", "1.1");
+  CHECK_RD("conf_gain", "1.125");
+  CHECK_WR("conf_gain", "0.03125");
+  CHECK_RD("conf_gain", "0.0625");
+  CHECK_WR("conf_gain", "0.0312499");
+  CHECK_RD("conf_gain", "0.0");
+
+  // Range and syntax.
+  assert(wr("conf_gain", "4") == -ERANGE);
+  assert(wr("conf_gain", "3.96875") == -ERANGE);
+  assert(wr("conf_gain", "-0.0625") == -ERANGE);
+  assert(wr("conf_gain", "99999999999999999999") == -ERANGE);
+  assert(wr("conf_gain", "1.2.3") == -EINVAL);
+  assert(wr("conf_gain", "1e3") == -EINVAL);
+  assert(wr("conf_gain", "- 1") == -EINVAL);
+  assert(wr("conf_gain", ".") == -EINVAL);
+  assert(wr("conf_gain", "") == -EINVAL);
+  assert(wr("conf_gain", "0x10") == -EINVAL);
+  assert(BITS(0, 27, 22) == 0);
+
+  // sfixed(3 downto -4): -8 .. 7.9375. Field 'mode' is 'fast'.
+  regs[7] = 2u << 14;
+  CHECK_WR("fixed_sfix", "-8");
+  assert(BITS(7, 7, 0) == 0x80);
+  CHECK_RD("fixed_sfix", "-8.0");
+  CHECK_WR("fixed_sfix", "7.9375");
+  assert(BITS(7, 7, 0) == 0x7f);
+  CHECK_RD("fixed_sfix", "7.9375");
+  CHECK_WR("fixed_sfix", "-0.0625");
+  assert(BITS(7, 7, 0) == 0xff);
+  CHECK_RD("fixed_sfix", "-0.0625");
+  CHECK_WR("fixed_sfix", "-1.03125");
+  CHECK_RD("fixed_sfix", "-1.0625");
+  CHECK_WR("fixed_sfix", "-0");
+  CHECK_RD("fixed_sfix", "0.0");
+  assert(wr("fixed_sfix", "8") == -ERANGE);
+  assert(wr("fixed_sfix", "-8.03125") == -ERANGE);
+
+  // ufixed(7 downto 2): 0 .. 252 in steps of 4.
+  CHECK_WR("fixed_scaled", "100");
+  assert(BITS(7, 13, 8) == 25);
+  CHECK_RD("fixed_scaled", "100");
+  CHECK_WR("fixed_scaled", "101");
+  CHECK_RD("fixed_scaled", "100");
+  CHECK_WR("fixed_scaled", "102");
+  CHECK_RD("fixed_scaled", "104");
+  CHECK_WR("fixed_scaled", "252");
+  CHECK_RD("fixed_scaled", "252");
+  assert(wr("fixed_scaled", "254") == -ERANGE);
+
+  // The other fields of the register are untouched.
+  CHECK_RD("fixed_sfix", "0.0");
+  CHECK_RD("fixed_mode", "fast");
+
+  // ufixed(-1 downto -24): exact output with up to 24 decimals.
+  regs[8] = 1;
+  CHECK_RD("fine_value", "0.000000059604644775390625");
+  regs[8] = 0xffffff;
+  CHECK_RD("fine_value", "0.999999940395355224609375");
+  CHECK_WR("fine_value", "0.5");
+  assert(regs[8] == 0x800000);
+  CHECK_WR("fine_value", "0.1");
+  assert(regs[8] == 1677722);
+  CHECK_WR("fine_value", "0.000000059604644775390625");
+  assert(regs[8] == 1);
+  CHECK_WR("fine_value", "0.2500000000000000000000001");
+  assert(regs[8] == 0x400000);
+  assert(wr("fine_value", "1") == -ERANGE);
+  assert(wr("fine_value", "0.99999998") == -ERANGE);
+}
+
+static void test_constants(void)
+{
+  CHECK_CONSTANT("answer", "42");
+  CHECK_CONSTANT("negative", "-8");
+  CHECK_CONSTANT("enabled", "1");
+  CHECK_CONSTANT("rate", "3.5");
+  CHECK_CONSTANT("greeting", "say \"hi\" \\ 20\302\260C");
+  CHECK_CONSTANT("address", "0x800000000");
+}
+
 int main(void)
 {
   test_probe();
@@ -335,6 +554,9 @@ int main(void)
   test_pulse_fields_use_default();
   test_read_only();
   test_register_array();
+  test_enumeration();
+  test_fixed_point();
+  test_constants();
 
   printf("All tests passed\n");
   return 0;

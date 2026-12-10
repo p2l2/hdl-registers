@@ -10,13 +10,19 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from hdl_registers.constant.bit_vector_constant import UnsignedVectorConstant
+from hdl_registers.constant.boolean_constant import BooleanConstant
+from hdl_registers.constant.float_constant import FloatConstant
+from hdl_registers.constant.integer_constant import IntegerConstant
+from hdl_registers.constant.string_constant import StringConstant
 from hdl_registers.field.bit import Bit
 from hdl_registers.field.bit_vector import BitVector
+from hdl_registers.field.enumeration import Enumeration
 from hdl_registers.field.integer import Integer
-from hdl_registers.field.numerical_interpretation import Signed, Unsigned
+from hdl_registers.field.numerical_interpretation import Fixed, Signed, Unsigned
 from hdl_registers.generator.register_code_generator import RegisterCodeGenerator
 from hdl_registers.register_modes import REGISTER_MODES
 
@@ -24,9 +30,16 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
 
+    from hdl_registers.constant.constant import Constant
     from hdl_registers.field.register_field import RegisterField
     from hdl_registers.register import Register
     from hdl_registers.register_list import RegisterList
+
+
+# Limits of the fixed-point formatting/parsing in the generated code, which uses 64-bit integer
+# arithmetic only. Fields outside of this range are accessible via the register attribute only.
+_MAX_FRACTION_BITS = 56
+_MAX_FIXED_SCALE_BITS = 30
 
 
 def linux_driver_name(register_list_name: str) -> str:
@@ -39,11 +52,17 @@ def linux_driver_name(register_list_name: str) -> str:
 
 @dataclass
 class _FieldInfo:
+    kind: str
     shift: int
     width: int
     is_signed: bool
+    # Limits of the field value. For fixed-point fields, in units of the least significant bit.
     min_value: int
     max_value: int
+    # Fixed-point: index of the least significant bit, i.e. the value is 'raw * 2**fixed_shift'.
+    fixed_shift: int = 0
+    # Enumeration: names of the elements, indexed by value.
+    enum_names: list[str] = field(default_factory=list)
 
     @property
     def mask(self) -> int:
@@ -54,11 +73,14 @@ class _FieldInfo:
 class _SysfsAttribute:
     name: str
     description: str
-    register_index: int
+    kind: str
     can_read: bool
     can_write: bool
-    write_base: str
-    field: _FieldInfo | None
+    register_index: int = 0
+    write_base: str = "HDLR_BASE_NONE"
+    field: _FieldInfo | None = None
+    # Constant: the value as C string literal.
+    text: str | None = None
 
     @property
     def permissions(self) -> str:
@@ -68,16 +90,27 @@ class _SysfsAttribute:
 
 class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
     """
-    Generate a Linux kernel platform driver that makes all registers and fields available
-    as sysfs attributes.
+    Generate a Linux kernel platform driver that makes all registers, fields and constants
+    available as sysfs attributes.
 
     The driver binds to a device tree node via its ``compatible`` string.
-    All attributes are placed in a ``regs`` sub-directory of the device in sysfs, e.g.
+    Registers and fields are placed in a ``regs`` sub-directory of the device in sysfs, e.g.
     ``/sys/bus/platform/devices/a0000000.pwm/regs/``.
+    Constants are placed in a ``constants`` sub-directory.
 
     * For each register, there is one attribute with the raw register value (hexadecimal).
-    * For each field of a supported type, there is one attribute with the field value (decimal).
-      Values written to a field attribute are range-checked against the field's limits.
+    * For each field, there is one attribute with the field value in its natural representation:
+
+      * :ref:`field_bit`, :ref:`field_integer` and :ref:`field_bit_vector` with unsigned/signed
+        interpretation: decimal integer.
+      * :ref:`field_bit_vector` with fixed-point interpretation: decimal number, e.g. ``-1.25``.
+        Values written are rounded to the nearest representable value.
+      * :ref:`field_enumeration`: name of the element, e.g. ``fast``.
+        An additional read-only attribute ``<field>_available`` lists all element names.
+
+      Values written to a field attribute are checked against the field's limits.
+      Out-of-range values give ``ERANGE``, malformed values give ``EINVAL``.
+    * For each constant, there is one read-only attribute with the constant value.
 
     Attribute file permissions are derived from the register mode:
     software-readable registers are world-readable, software-writeable registers are writeable
@@ -91,14 +124,9 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
       so that writing one field does not trigger a pulse on the other fields.
 
     Register arrays are flattened, giving attribute names like ``<array>_<index>_<register>``.
-
-    Currently supported field types: :ref:`field_bit`, :ref:`field_integer` and
-    :ref:`field_bit_vector` with unsigned or signed interpretation.
-    Fields of other types (enumeration, fixed-point) are accessible via the register attribute
-    only.
     """
 
-    __version__ = "0.1.0"
+    __version__ = "0.2.0"
 
     SHORT_DESCRIPTION = "Linux sysfs driver"
 
@@ -147,8 +175,10 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
         """
         Get the complete C source code of the kernel module.
         """
-        attributes = list(self._iterate_attributes())
+        attributes = list(self._iterate_register_attributes())
         self._check_attribute_names(attributes=attributes)
+
+        constants = [_get_constant_attribute(constant) for constant in self.iterate_constants()]
 
         code = f"""\
 #include <linux/bitops.h>
@@ -159,6 +189,7 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/string.h>
 #include <linux/sysfs.h>
 
 #define HDLR_DRIVER_NAME "{self.driver_name}"
@@ -168,8 +199,8 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
 
 {self._default_values()}
 {_RUNTIME_CODE}
-{self._attribute_table(attributes=attributes)}
-{self._driver(num_attributes=len(attributes))}"""
+{_attribute_tables(attributes=attributes, constants=constants)}
+{self._driver(num_attributes=len(attributes) + len(constants))}"""
 
         return _tabify(code)
 
@@ -199,7 +230,7 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
                     name = f"{register_array.name}_{array_index}_{register.name}"
                     yield register_index, name, register
 
-    def _iterate_attributes(self) -> Iterator[_SysfsAttribute]:
+    def _iterate_register_attributes(self) -> Iterator[_SysfsAttribute]:
         for register_index, register_name, register in self._iterate_indexed_registers():
             can_read = register.mode.software_can_read
             can_write = register.mode.software_can_write
@@ -208,28 +239,44 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
             yield _SysfsAttribute(
                 name=register_name,
                 description=f"Register '{register_name}', mode '{register.mode.shorthand}'.",
-                register_index=register_index,
+                kind="HDLR_KIND_REGISTER",
                 can_read=can_read,
                 can_write=can_write,
+                register_index=register_index,
                 write_base=write_base,
-                field=None,
             )
 
-            for field in register.fields:
-                field_info = _get_field_info(field=field)
+            for register_field in register.fields:
+                field_info = _get_field_info(field=register_field)
                 if field_info is None:
-                    # Field type not supported (yet). Accessible via the register attribute only.
+                    # Field not supported. Accessible via the register attribute only.
                     continue
 
+                field_name = f"{register_name}_{register_field.name}"
+                field_description = f"Field '{register_field.name}' in register '{register_name}'."
+
                 yield _SysfsAttribute(
-                    name=f"{register_name}_{field.name}",
-                    description=f"Field '{field.name}' in register '{register_name}'.",
-                    register_index=register_index,
+                    name=field_name,
+                    description=field_description,
+                    kind=field_info.kind,
                     can_read=can_read,
                     can_write=can_write,
+                    register_index=register_index,
                     write_base=write_base,
                     field=field_info,
                 )
+
+                if field_info.kind == "HDLR_KIND_ENUM":
+                    yield _SysfsAttribute(
+                        name=f"{field_name}_available",
+                        description=f"Element names of field '{register_field.name}' "
+                        f"in register '{register_name}'.",
+                        kind="HDLR_KIND_ENUM_AVAILABLE",
+                        can_read=True,
+                        can_write=False,
+                        register_index=register_index,
+                        field=field_info,
+                    )
 
     def _check_attribute_names(self, attributes: list[_SysfsAttribute]) -> None:
         names = set()
@@ -257,59 +304,6 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
 // Default values of the writeable registers. Registers not listed have default value zero.
 static const u32 hdlr_defaults[HDLR_NUM_REGS ? HDLR_NUM_REGS : 1] = {{
 {values}}};
-"""
-
-    @staticmethod
-    def _attribute_table(attributes: list[_SysfsAttribute]) -> str:
-        entries = ""
-        pointers = ""
-        for index, attribute in enumerate(attributes):
-            show = "hdlr_show" if attribute.can_read else "NULL"
-            store = "hdlr_store" if attribute.can_write else "NULL"
-
-            entries += f"""\
-    // {attribute.description}
-    {{
-        .dev_attr = {{
-            .attr = {{ .name = "{attribute.name}", .mode = {attribute.permissions} }},
-            .show = {show},
-            .store = {store},
-        }},
-        .reg_index = {attribute.register_index},
-        .write_base = {attribute.write_base},
-"""
-            field = attribute.field
-            if field is not None:
-                entries += f"""\
-        .is_field = true,
-        .is_signed = {"true" if field.is_signed else "false"},
-        .shift = {field.shift},
-        .width = {field.width},
-        .mask = 0x{field.mask:08x},
-        .min_value = {_c_s64(field.min_value)},
-        .max_value = {_c_s64(field.max_value)},
-"""
-            entries += "    },\n"
-
-            pointers += f"    &hdlr_attributes[{index}].dev_attr.attr,\n"
-
-        return f"""\
-static struct hdlr_attribute hdlr_attributes[] = {{
-{entries}}};
-
-static struct attribute *hdlr_attrs[] = {{
-{pointers}    NULL,
-}};
-
-static const struct attribute_group hdlr_group = {{
-    .name = "regs",
-    .attrs = hdlr_attrs,
-}};
-
-static const struct attribute_group *hdlr_groups[] = {{
-    &hdlr_group,
-    NULL,
-}};
 """
 
     def _driver(self, num_attributes: int) -> str:
@@ -355,41 +349,236 @@ def _get_write_base(register: Register) -> str:
     return "HDLR_BASE_DEFAULT"
 
 
-def _get_field_info(field: RegisterField) -> _FieldInfo | None:
+def _get_field_info(field: RegisterField) -> _FieldInfo | None:  # noqa: PLR0911
     """
-    Return ``None`` if the field type is not supported.
+    Return ``None`` if the field is not supported.
     """
+
+    def info(
+        kind: str,
+        is_signed: bool,
+        min_value: int,
+        max_value: int,
+        **kwargs: Any,  # noqa: ANN401
+    ) -> _FieldInfo:
+        return _FieldInfo(
+            kind=kind,
+            shift=field.base_index,
+            width=field.width,
+            is_signed=is_signed,
+            min_value=min_value,
+            max_value=max_value,
+            **kwargs,
+        )
+
     if isinstance(field, Bit):
-        is_signed, min_value, max_value = False, 0, 1
+        return info(kind="HDLR_KIND_INTEGER", is_signed=False, min_value=0, max_value=1)
 
-    elif isinstance(field, Integer):
-        is_signed, min_value, max_value = field.is_signed, field.min_value, field.max_value
+    if isinstance(field, Integer):
+        return info(
+            kind="HDLR_KIND_INTEGER",
+            is_signed=field.is_signed,
+            min_value=field.min_value,
+            max_value=field.max_value,
+        )
 
-    elif isinstance(field, BitVector) and isinstance(
-        field.numerical_interpretation, (Unsigned, Signed)
-    ):
+    if isinstance(field, Enumeration):
+        return info(
+            kind="HDLR_KIND_ENUM",
+            is_signed=False,
+            min_value=0,
+            max_value=len(field.elements) - 1,
+            enum_names=[element.name for element in field.elements],
+        )
+
+    if isinstance(field, BitVector):
         numerical_interpretation = field.numerical_interpretation
         is_signed = numerical_interpretation.is_signed
-        min_value = int(numerical_interpretation.min_value)
-        max_value = int(numerical_interpretation.max_value)
 
+        # Limits in units of the least significant bit, i.e. as plain integer.
+        min_raw = -(2 ** (field.width - 1)) if is_signed else 0
+        max_raw = 2 ** (field.width - 1) - 1 if is_signed else 2**field.width - 1
+
+        if isinstance(numerical_interpretation, (Unsigned, Signed)):
+            return info(
+                kind="HDLR_KIND_INTEGER", is_signed=is_signed, min_value=min_raw, max_value=max_raw
+            )
+
+        if isinstance(numerical_interpretation, Fixed):
+            fixed_shift = numerical_interpretation.min_bit_index
+            if not -_MAX_FRACTION_BITS <= fixed_shift <= _MAX_FIXED_SCALE_BITS:
+                return None
+
+            return info(
+                kind="HDLR_KIND_FIXED",
+                is_signed=is_signed,
+                min_value=min_raw,
+                max_value=max_raw,
+                fixed_shift=fixed_shift,
+            )
+
+    return None
+
+
+def _get_constant_attribute(constant: Constant) -> _SysfsAttribute:
+    if isinstance(constant, BooleanConstant):
+        value = "1" if constant.value else "0"
+    elif isinstance(constant, (IntegerConstant, FloatConstant)):
+        # Casting a Python float to string guarantees full precision.
+        value = str(constant.value)
+    elif isinstance(constant, StringConstant):
+        value = constant.value
+    elif isinstance(constant, UnsignedVectorConstant):
+        value = f"{constant.prefix}{constant.value_without_separator}"
     else:
-        return None
+        raise TypeError(f"Got unexpected constant type. {constant}")
 
-    return _FieldInfo(
-        shift=field.base_index,
-        width=field.width,
-        is_signed=is_signed,
-        min_value=min_value,
-        max_value=max_value,
+    return _SysfsAttribute(
+        name=constant.name,
+        description=f"Constant '{constant.name}'.",
+        kind="HDLR_KIND_CONSTANT",
+        can_read=True,
+        can_write=False,
+        text=_c_string_literal(value),
     )
 
 
-def _c_s64(value: int) -> str:
+def _attribute_tables(attributes: list[_SysfsAttribute], constants: list[_SysfsAttribute]) -> str:
+    # Name tables of the enumerations. Fields in register arrays share one table.
+    enum_tables: dict[tuple[str, ...], str] = {}
+    enum_code = ""
+    for attribute in attributes:
+        if attribute.field is not None and attribute.field.enum_names:
+            names = tuple(attribute.field.enum_names)
+            if names not in enum_tables:
+                symbol = f"hdlr_enum_names_{len(enum_tables)}"
+                enum_tables[names] = symbol
+                quoted = ", ".join(f'"{name}"' for name in names)
+                enum_code += f"static const char * const {symbol}[] = {{ {quoted} }};\n"
+
+    code = ""
+    if enum_code:
+        code += f"// Element names of the enumeration fields, indexed by value.\n{enum_code}\n"
+
+    code += _attribute_group(
+        table="hdlr_attributes",
+        group="hdlr_group",
+        directory="regs",
+        attributes=attributes,
+        enum_tables=enum_tables,
+    )
+
+    groups = "    &hdlr_group,\n"
+    if constants:
+        code += _attribute_group(
+            table="hdlr_constants",
+            group="hdlr_constants_group",
+            directory="constants",
+            attributes=constants,
+            enum_tables=enum_tables,
+        )
+        groups += "    &hdlr_constants_group,\n"
+
+    return f"""\
+{code}\
+static const struct attribute_group *hdlr_groups[] = {{
+{groups}    NULL,
+}};
+"""
+
+
+def _attribute_group(
+    table: str,
+    group: str,
+    directory: str,
+    attributes: list[_SysfsAttribute],
+    enum_tables: dict[tuple[str, ...], str],
+) -> str:
+    entries = ""
+    pointers = ""
+    for index, attribute in enumerate(attributes):
+        entries += _attribute_entry(attribute=attribute, enum_tables=enum_tables)
+        pointers += f"    &{table}[{index}].dev_attr.attr,\n"
+
+    return f"""\
+static struct hdlr_attribute {table}[] = {{
+{entries}}};
+
+static struct attribute *{table}_attrs[] = {{
+{pointers}    NULL,
+}};
+
+static const struct attribute_group {group} = {{
+    .name = "{directory}",
+    .attrs = {table}_attrs,
+}};
+
+"""
+
+
+def _attribute_entry(attribute: _SysfsAttribute, enum_tables: dict[tuple[str, ...], str]) -> str:
+    show = "hdlr_show" if attribute.can_read else "NULL"
+    store = "hdlr_store" if attribute.can_write else "NULL"
+
+    entry = f"""\
+    // {attribute.description}
+    {{
+        .dev_attr = {{
+            .attr = {{
+                .name = "{attribute.name}",
+                .mode = {attribute.permissions},
+            }},
+            .show = {show},
+            .store = {store},
+        }},
+        .kind = {attribute.kind},
+"""
+    if attribute.kind != "HDLR_KIND_CONSTANT":
+        entry += f"""\
+        .reg_index = {attribute.register_index},
+        .write_base = {attribute.write_base},
+"""
+
+    field_info = attribute.field
+    if field_info is not None:
+        entry += f"""\
+        .is_signed = {"true" if field_info.is_signed else "false"},
+        .shift = {field_info.shift},
+        .width = {field_info.width},
+        .mask = 0x{field_info.mask:08x},
+        .min_value = {field_info.min_value}LL,
+        .max_value = {field_info.max_value}LL,
+"""
+        if field_info.kind == "HDLR_KIND_FIXED":
+            entry += f"        .fixed_shift = {field_info.fixed_shift},\n"
+
+        if field_info.enum_names:
+            entry += f"""\
+        .enum_names = {enum_tables[tuple(field_info.enum_names)]},
+        .num_enum_names = {len(field_info.enum_names)},
+"""
+
+    if attribute.text is not None:
+        entry += f"        .text = {attribute.text},\n"
+
+    return entry + "    },\n"
+
+
+def _c_string_literal(value: str) -> str:
     """
-    C literal for a signed 64-bit value.
+    C string literal with the UTF-8 encoded ``value``.
+    Everything except printable ASCII is escaped as three-digit octal, which can not be
+    misinterpreted when followed by another digit (as opposed to hexadecimal escapes).
     """
-    return f"{value}LL"
+    result = ""
+    for byte in value.encode("utf-8"):
+        character = chr(byte)
+        if character in ('"', "\\") or not 0x20 <= byte <= 0x7E:
+            result += f"\\{byte:03o}"
+        else:
+            result += character
+
+    return f'"{result}"'
 
 
 def _tabify(code: str) -> str:
@@ -418,17 +607,38 @@ enum hdlr_write_base {
     HDLR_BASE_DEFAULT,
 };
 
+enum hdlr_kind {
+    // Raw register value, hexadecimal.
+    HDLR_KIND_REGISTER,
+    // Field with integer value: bit, integer, unsigned/signed bit vector.
+    HDLR_KIND_INTEGER,
+    // Field with fixed-point value: decimal number.
+    HDLR_KIND_FIXED,
+    // Enumeration field: element name.
+    HDLR_KIND_ENUM,
+    // Read-only list of the element names of an enumeration field.
+    HDLR_KIND_ENUM_AVAILABLE,
+    // Read-only constant value.
+    HDLR_KIND_CONSTANT,
+};
+
 struct hdlr_attribute {
     struct device_attribute dev_attr;
+    enum hdlr_kind kind;
     u32 reg_index;
     enum hdlr_write_base write_base;
-    bool is_field;
     bool is_signed;
     u8 shift;
     u8 width;
     u32 mask;
+    // Limits of the field value. Fixed-point: in units of the least significant bit.
     s64 min_value;
     s64 max_value;
+    // Fixed-point: the value is 'raw * 2^fixed_shift'.
+    s8 fixed_shift;
+    const char * const *enum_names;
+    u32 num_enum_names;
+    const char *text;
 };
 
 struct hdlr_priv {
@@ -444,25 +654,157 @@ static inline struct hdlr_attribute *to_hdlr_attribute(struct device_attribute *
     return container_of(attr, struct hdlr_attribute, dev_attr);
 }
 
+// Format 'raw * 2^fixed_shift' exactly as decimal number, without floating point.
+static ssize_t hdlr_emit_fixed(char *buf, s64 raw, int fixed_shift)
+{
+    unsigned int frac_bits = -fixed_shift;
+    u64 magnitude, frac, mask;
+    char digits[64];
+    unsigned int n = 0;
+
+    if (fixed_shift >= 0)
+        return sysfs_emit(buf, "%lld\\n", raw * (1LL << fixed_shift));
+
+    magnitude = raw < 0 ? -(u64)raw : (u64)raw;
+    mask = (1ULL << frac_bits) - 1;
+    frac = magnitude & mask;
+
+    // Each multiplication by ten gives one decimal digit. 'frac_bits' digits are always exact.
+    do {
+        frac *= 10;
+        digits[n++] = '0' + (frac >> frac_bits);
+        frac &= mask;
+    } while (frac && n < frac_bits);
+    digits[n] = '\\0';
+
+    return sysfs_emit(buf, "%s%llu.%s\\n", raw < 0 ? "-" : "", magnitude >> frac_bits, digits);
+}
+
+// Parse a decimal number "[-+]123.456" into 'raw', where the value is 'raw * 2^fixed_shift'.
+// Rounds to the nearest representable value, ties away from zero.
+static int hdlr_parse_fixed(const char *buf, int fixed_shift, s64 *raw)
+{
+    unsigned int frac_bits = fixed_shift < 0 ? -fixed_shift : 0;
+    unsigned int num_int_digits = 0, num_frac_digits = 0, i;
+    u64 int_part = 0, frac = 0, denom = 1, bits = 0, magnitude;
+    bool negative = false;
+    const char *p = buf;
+
+    if (*p == '-' || *p == '+')
+        negative = *p++ == '-';
+
+    for (; *p >= '0' && *p <= '9'; p++, num_int_digits++) {
+        if (int_part >= (1ULL << 58))
+            return -ERANGE;
+        int_part = int_part * 10 + (*p - '0');
+    }
+
+    if (*p == '.') {
+        // Digits beyond the 18th are below the resolution of any supported field.
+        for (p++; *p >= '0' && *p <= '9'; p++, num_frac_digits++) {
+            if (num_frac_digits < 18) {
+                frac = frac * 10 + (*p - '0');
+                denom *= 10;
+            }
+        }
+    }
+
+    if (*p == '\\n')
+        p++;
+    if (*p != '\\0' || (num_int_digits == 0 && num_frac_digits == 0))
+        return -EINVAL;
+
+    // Binary long division of the decimal fraction, with one extra bit for rounding.
+    for (i = 0; i <= frac_bits; i++) {
+        frac *= 2;
+        bits = bits * 2 + (frac >= denom);
+        if (frac >= denom)
+            frac -= denom;
+    }
+    bits = (bits + 1) >> 1;
+
+    if (int_part >= (1ULL << (62 - frac_bits)))
+        return -ERANGE;
+    magnitude = (int_part << frac_bits) + bits;
+
+    // Positive 'fixed_shift': the value is a multiple of 2^fixed_shift. Round to nearest.
+    if (fixed_shift > 0)
+        magnitude = (magnitude + (1ULL << (fixed_shift - 1))) >> fixed_shift;
+
+    *raw = negative ? -(s64)magnitude : (s64)magnitude;
+
+    return 0;
+}
+
 static ssize_t hdlr_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
     struct hdlr_priv *priv = dev_get_drvdata(dev);
     const struct hdlr_attribute *a = to_hdlr_attribute(attr);
+    ssize_t len = 0;
+    s64 field_value;
     u32 value;
+    u32 i;
+
+    switch (a->kind) {
+    case HDLR_KIND_CONSTANT:
+        return sysfs_emit(buf, "%s\\n", a->text);
+    case HDLR_KIND_ENUM_AVAILABLE:
+        for (i = 0; i < a->num_enum_names; i++)
+            len += sysfs_emit_at(buf, len, "%s%s", i ? " " : "", a->enum_names[i]);
+        return len + sysfs_emit_at(buf, len, "\\n");
+    default:
+        break;
+    }
 
     mutex_lock(&priv->lock);
     value = ioread32(priv->base + 4 * a->reg_index);
     mutex_unlock(&priv->lock);
 
-    if (!a->is_field)
+    if (a->kind == HDLR_KIND_REGISTER)
         return sysfs_emit(buf, "0x%08x\\n", value);
 
     value = (value & a->mask) >> a->shift;
+    field_value = a->is_signed ? (s64)sign_extend32(value, a->width - 1) : (s64)value;
 
-    if (a->is_signed)
-        return sysfs_emit(buf, "%d\\n", sign_extend32(value, a->width - 1));
+    if (a->kind == HDLR_KIND_FIXED)
+        return hdlr_emit_fixed(buf, field_value, a->fixed_shift);
 
-    return sysfs_emit(buf, "%u\\n", value);
+    // Hardware may return a value that is not an element of the enumeration.
+    if (a->kind == HDLR_KIND_ENUM && field_value < a->num_enum_names)
+        return sysfs_emit(buf, "%s\\n", a->enum_names[field_value]);
+
+    return sysfs_emit(buf, "%lld\\n", field_value);
+}
+
+// Convert the written string to a field value, with range check.
+static int hdlr_parse_field(const struct hdlr_attribute *a, const char *buf, s64 *field_value)
+{
+    int ret;
+    u32 i;
+
+    switch (a->kind) {
+    case HDLR_KIND_ENUM:
+        for (i = 0; i < a->num_enum_names; i++) {
+            if (sysfs_streq(buf, a->enum_names[i])) {
+                *field_value = i;
+                return 0;
+            }
+        }
+        return -EINVAL;
+    case HDLR_KIND_FIXED:
+        ret = hdlr_parse_fixed(buf, a->fixed_shift, field_value);
+        break;
+    default:
+        ret = kstrtos64(buf, 0, field_value);
+        break;
+    }
+
+    if (ret)
+        return ret;
+    if (*field_value < a->min_value || *field_value > a->max_value)
+        return -ERANGE;
+
+    return 0;
 }
 
 static ssize_t hdlr_store(struct device *dev, struct device_attribute *attr, const char *buf,
@@ -476,21 +818,16 @@ static ssize_t hdlr_store(struct device *dev, struct device_attribute *attr, con
     u32 base;
     int ret;
 
-    if (a->is_field) {
-        ret = kstrtos64(buf, 0, &field_value);
-        if (ret)
-            return ret;
-        if (field_value < a->min_value || field_value > a->max_value)
-            return -ERANGE;
-    } else {
+    if (a->kind == HDLR_KIND_REGISTER)
         ret = kstrtou32(buf, 0, &value);
-        if (ret)
-            return ret;
-    }
+    else
+        ret = hdlr_parse_field(a, buf, &field_value);
+    if (ret)
+        return ret;
 
     mutex_lock(&priv->lock);
 
-    if (a->is_field) {
+    if (a->kind != HDLR_KIND_REGISTER) {
         switch (a->write_base) {
         case HDLR_BASE_HW:
             base = ioread32(addr);

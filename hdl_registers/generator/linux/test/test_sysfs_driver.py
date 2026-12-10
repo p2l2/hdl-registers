@@ -14,6 +14,7 @@
 import pytest
 from tsfpga.system_utils import read_file
 
+from hdl_registers.field.numerical_interpretation import UnsignedFixedPoint
 from hdl_registers.generator.linux.makefile import LinuxSysfsMakefileGenerator
 from hdl_registers.generator.linux.sysfs_driver import LinuxSysfsDriverGenerator
 from hdl_registers.register_list import RegisterList
@@ -46,7 +47,7 @@ def test_kernel_coding_style_tab_indentation(register_list, tmp_path):
     code = read_file(LinuxSysfsDriverGenerator(register_list, tmp_path).create())
 
     assert "\n\t.probe = hdlr_probe,\n" in code
-    assert "\n\t\tif (ret)\n" in code
+    assert "\n\tif (!priv)\n\t\treturn -ENOMEM;\n" in code
     for line in code.split("\n"):
         assert not line.startswith("    "), line
 
@@ -109,3 +110,81 @@ def test_makefile(register_list, tmp_path):
 
     assert "\nobj-m += apa_sysfs.o\n" in code
     assert "\n\t$(MAKE) -C $(KDIR) M=$(CURDIR) modules\n" in code
+
+
+def test_constants_are_in_separate_group_with_escaped_strings(tmp_path):
+    register_list = RegisterList(name="apa")
+    register_list.add_constant(name="text", value='a "b" \\ c\nd\u00b0', description="")
+    register_list.add_constant(name="flag", value=False, description="")
+
+    code = read_file(LinuxSysfsDriverGenerator(register_list, tmp_path).create())
+
+    assert '\t\t.text = "a \\042b\\042 \\134 c\\012d\\302\\260",\n' in code
+    assert '\t\t.text = "0",\n' in code
+    assert '\t.name = "constants",\n' in code
+    assert "\t&hdlr_constants_group,\n" in code
+
+
+def test_no_constants_group_without_constants(register_list, tmp_path):
+    code = read_file(LinuxSysfsDriverGenerator(register_list, tmp_path).create())
+    assert "constants" not in code
+
+
+def test_enumeration_has_available_attribute(tmp_path):
+    register_list = RegisterList(name="apa")
+    register = register_list.append_register(name="conf", mode=REGISTER_MODES["w"], description="")
+    register.append_enumeration(
+        name="speed", description="", elements={"slow": "", "fast": ""}, default_value="fast"
+    )
+
+    code = read_file(LinuxSysfsDriverGenerator(register_list, tmp_path).create())
+
+    assert 'static const char * const hdlr_enum_names_0[] = { "slow", "fast" };\n' in code
+    assert '\t\t\t\t.name = "conf_speed",\n\t\t\t\t.mode = 0200,\n' in code
+    # Read-only, even though the register is write-only.
+    assert '\t\t\t\t.name = "conf_speed_available",\n\t\t\t\t.mode = 0444,\n' in code
+
+
+def test_enumeration_name_table_is_shared_within_register_array(tmp_path):
+    register_list = RegisterList(name="apa")
+    register_array = register_list.append_register_array(name="ch", length=3, description="")
+    register = register_array.append_register(
+        name="conf", mode=REGISTER_MODES["r_w"], description=""
+    )
+    register.append_enumeration(
+        name="speed", description="", elements={"slow": "", "fast": ""}, default_value="fast"
+    )
+
+    code = read_file(LinuxSysfsDriverGenerator(register_list, tmp_path).create())
+
+    assert code.count("static const char * const hdlr_enum_names_") == 1
+    assert code.count(".enum_names = hdlr_enum_names_0,") == 6
+    assert '.name = "ch_2_conf_speed_available",' in code
+
+
+@pytest.mark.parametrize(
+    ("max_bit_index", "min_bit_index", "is_supported"),
+    [(3, -4, True), (-25, -56, True), (-30, -57, False), (31, 30, True), (32, 31, False)],
+)
+def test_fixed_point_limits(tmp_path, max_bit_index, min_bit_index, is_supported):
+    register_list = RegisterList(name="apa")
+    register = register_list.append_register(
+        name="conf", mode=REGISTER_MODES["r_w"], description=""
+    )
+    width = max_bit_index - min_bit_index + 1
+    register.append_bit_vector(
+        name="value",
+        description="",
+        width=width,
+        default_value="0" * width,
+        numerical_interpretation=UnsignedFixedPoint(
+            max_bit_index=max_bit_index, min_bit_index=min_bit_index
+        ),
+    )
+
+    code = read_file(LinuxSysfsDriverGenerator(register_list, tmp_path).create())
+
+    assert ('.name = "conf_value",' in code) == is_supported
+    assert '.name = "conf",' in code
+    if is_supported:
+        assert f"\t\t.fixed_shift = {min_bit_index},\n" in code
