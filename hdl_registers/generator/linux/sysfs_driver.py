@@ -50,6 +50,18 @@ def linux_driver_name(register_list_name: str) -> str:
     return f"{register_list_name}_sysfs"
 
 
+def device_tree_compatible(register_list_name: str, compatible: str | None) -> str:
+    """
+    Device tree ``compatible`` string of the device.
+    Default ``hdl-registers,<register list name>`` if ``compatible`` is not specified.
+    """
+    result = f"hdl-registers,{register_list_name}" if compatible is None else compatible
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9,._+\-]*", result):
+        raise ValueError(f'Invalid device tree compatible string: "{result}".')
+
+    return result
+
+
 @dataclass
 class _FieldInfo:
     kind: str
@@ -81,6 +93,12 @@ class _SysfsAttribute:
     field: _FieldInfo | None = None
     # Constant: the value as C string literal.
     text: str | None = None
+    # Plain value of a constant, and the description from the register list, for documentation.
+    value: str | None = None
+    doc: str = ""
+    # Name and mode of the register, for documentation.
+    register_name: str = ""
+    mode: str = ""
 
     @property
     def permissions(self) -> str:
@@ -124,9 +142,17 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
       so that writing one field does not trigger a pulse on the other fields.
 
     Register arrays are flattened, giving attribute names like ``<array>_<index>_<register>``.
+
+    Optionally, the driver can notify user space on an interrupt of the device:
+    ``poll()``/``select()`` on the attributes listed in ``interrupt_notify`` returns when the
+    interrupt occurs.
+    The interrupt is taken from the device tree node (first entry of ``interrupts``), and is
+    optional there.
+    Use an edge-triggered interrupt if the hardware signal is a level that stays active,
+    since the driver does not clear the interrupt in the hardware.
     """
 
-    __version__ = "0.2.0"
+    __version__ = "0.3.0"
 
     SHORT_DESCRIPTION = "Linux sysfs driver"
 
@@ -137,6 +163,7 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
         register_list: RegisterList,
         output_folder: Path,
         compatible: str | None = None,
+        interrupt_notify: list[str] | None = None,
     ) -> None:
         """
         For argument description, please see the super class.
@@ -144,12 +171,17 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
         Arguments:
             compatible: Device tree ``compatible`` string that the driver shall bind to.
                 If not specified, ``hdl-registers,<register list name>`` is used.
+            interrupt_notify: Names of readable register/field attributes, e.g.
+                ``["status_done"]``, that are notified (``sysfs_notify()``) when the interrupt
+                of the device occurs.
+                If not specified, the driver does not use interrupts.
         """
         super().__init__(register_list=register_list, output_folder=output_folder)
 
-        self.compatible = f"hdl-registers,{self.name}" if compatible is None else compatible
-        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9,._+\-]*", self.compatible):
-            raise ValueError(f'Invalid device tree compatible string: "{self.compatible}".')
+        self.compatible = device_tree_compatible(
+            register_list_name=self.name, compatible=compatible
+        )
+        self.interrupt_notify = [] if interrupt_notify is None else list(interrupt_notify)
 
         self.driver_name = linux_driver_name(register_list_name=self.name)
 
@@ -175,15 +207,13 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
         """
         Get the complete C source code of the kernel module.
         """
-        attributes = list(self._iterate_register_attributes())
-        self._check_attribute_names(attributes=attributes)
-
-        constants = [_get_constant_attribute(constant) for constant in self.iterate_constants()]
+        attributes, constants = self.get_attributes()
+        interrupt_include = "#include <linux/interrupt.h>\n" if self.interrupt_notify else ""
 
         code = f"""\
 #include <linux/bitops.h>
 #include <linux/device.h>
-#include <linux/io.h>
+{interrupt_include}#include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -199,10 +229,80 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
 
 {self._default_values()}
 {_RUNTIME_CODE}
+{self._interrupt()}\
+{self._probe()}
 {_attribute_tables(attributes=attributes, constants=constants)}
 {self._driver(num_attributes=len(attributes) + len(constants))}"""
 
         return _tabify(code)
+
+    def get_attributes(self) -> tuple[list[_SysfsAttribute], list[_SysfsAttribute]]:
+        """
+        Get the sysfs attributes of the registers/fields, and of the constants.
+        Checks the attribute names and the ``interrupt_notify`` argument.
+        """
+        attributes = list(self._iterate_register_attributes())
+        self._check_attribute_names(attributes=attributes)
+
+        readable = {attribute.name for attribute in attributes if attribute.can_read}
+        for name in self.interrupt_notify:
+            if name not in readable:
+                raise ValueError(
+                    f'Error in register list "{self.name}": '
+                    f'Interrupt notify attribute "{name}" does not exist or is not readable.'
+                )
+
+        constants = [_get_constant_attribute(constant) for constant in self.iterate_constants()]
+
+        return attributes, constants
+
+    def _interrupt(self) -> str:
+        if not self.interrupt_notify:
+            return ""
+
+        notify = "".join(
+            f'    sysfs_notify(&dev->kobj, "regs", "{name}");\n' for name in self.interrupt_notify
+        )
+
+        return f"""\
+// Interrupt of the device: wake up poll()/select() on the notified attributes.
+static irqreturn_t hdlr_irq_handler(int irq, void *dev_id)
+{{
+    struct device *dev = dev_id;
+
+{notify}
+    return IRQ_HANDLED;
+}}
+
+// The interrupt is optional in the device tree. Its trigger type is taken from there as well.
+static int hdlr_setup_irq(struct platform_device *pdev)
+{{
+    int irq = platform_get_irq_optional(pdev, 0);
+
+    if (irq == -ENXIO)
+        return 0;
+    if (irq < 0)
+        return irq;
+
+    return devm_request_irq(&pdev->dev, irq, hdlr_irq_handler, 0, dev_name(&pdev->dev),
+                &pdev->dev);
+}}
+
+"""
+
+    def _probe(self) -> str:
+        if not self.interrupt_notify:
+            return _PROBE_CODE.replace("HDLR_RET_DECL\n", "").replace("HDLR_SETUP_IRQ", "")
+
+        setup_irq = """\
+    ret = hdlr_setup_irq(pdev);
+    if (ret)
+        return ret;
+
+"""
+        return _PROBE_CODE.replace("HDLR_RET_DECL", "    int ret;").replace(
+            "HDLR_SETUP_IRQ", setup_irq
+        )
 
     def _number_of_registers(self) -> int:
         if not self.register_list.register_objects:
@@ -244,6 +344,9 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
                 can_write=can_write,
                 register_index=register_index,
                 write_base=write_base,
+                doc=register.description,
+                register_name=register_name,
+                mode=register.mode.shorthand,
             )
 
             for register_field in register.fields:
@@ -264,6 +367,9 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
                     register_index=register_index,
                     write_base=write_base,
                     field=field_info,
+                    doc=register_field.description,
+                    register_name=register_name,
+                    mode=register.mode.shorthand,
                 )
 
                 if field_info.kind == "HDLR_KIND_ENUM":
@@ -276,6 +382,9 @@ class LinuxSysfsDriverGenerator(RegisterCodeGenerator):
                         can_write=False,
                         register_index=register_index,
                         field=field_info,
+                        doc=f"Values accepted by '{field_name}'.",
+                        register_name=register_name,
+                        mode=register.mode.shorthand,
                     )
 
     def _check_attribute_names(self, attributes: list[_SysfsAttribute]) -> None:
@@ -440,6 +549,8 @@ def _get_constant_attribute(constant: Constant) -> _SysfsAttribute:
         can_read=True,
         can_write=False,
         text=_c_string_literal(value),
+        value=value,
+        doc=constant.description,
     )
 
 
@@ -850,12 +961,17 @@ static ssize_t hdlr_store(struct device *dev, struct device_attribute *attr, con
 
     return count;
 }
+"""
 
+
+# Probe function. HDLR_RET_DECL and HDLR_SETUP_IRQ are replaced by the interrupt setup, if any.
+_PROBE_CODE = """\
 static int hdlr_probe(struct platform_device *pdev)
 {
     struct device *dev = &pdev->dev;
     struct hdlr_priv *priv;
     struct resource *res;
+HDLR_RET_DECL
 
     priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
     if (!priv)
@@ -875,6 +991,6 @@ static int hdlr_probe(struct platform_device *pdev)
     memcpy(priv->shadow, hdlr_defaults, sizeof(priv->shadow));
     platform_set_drvdata(pdev, priv);
 
-    return 0;
+HDLR_SETUP_IRQ    return 0;
 }
 """

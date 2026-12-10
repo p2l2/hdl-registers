@@ -188,3 +188,47 @@ def test_fixed_point_limits(tmp_path, max_bit_index, min_bit_index, is_supported
     assert '.name = "conf",' in code
     if is_supported:
         assert f"\t\t.fixed_shift = {min_bit_index},\n" in code
+
+
+def test_makefile_supports_yocto_module_class(register_list, tmp_path):
+    code = read_file(LinuxSysfsMakefileGenerator(register_list, tmp_path).create())
+
+    assert "\nKDIR ?= $(KERNEL_SRC)\n" in code
+    assert "\nmodules_install:\n\t$(MAKE) -C $(KDIR) M=$(CURDIR) modules_install\n" in code
+
+
+def test_no_interrupt_code_without_interrupt_notify(register_list, tmp_path):
+    code = read_file(LinuxSysfsDriverGenerator(register_list, tmp_path).create())
+
+    assert "interrupt" not in code
+    assert "irq" not in code
+    assert "hdlr_setup_irq" not in code
+
+
+def test_interrupt_notify(register_list, tmp_path):
+    code = read_file(
+        LinuxSysfsDriverGenerator(
+            register_list, tmp_path, interrupt_notify=["conf_enable", "conf"]
+        ).create()
+    )
+
+    assert "#include <linux/interrupt.h>\n" in code
+    assert (
+        '\tsysfs_notify(&dev->kobj, "regs", "conf_enable");\n'
+        '\tsysfs_notify(&dev->kobj, "regs", "conf");\n'
+    ) in code
+    # Interrupt is requested when the driver data is set up.
+    assert "\tplatform_set_drvdata(pdev, priv);\n\n\tret = hdlr_setup_irq(pdev);\n" in code
+
+
+@pytest.mark.parametrize("name", ["conf_disable", "command"])
+def test_interrupt_notify_with_unknown_or_write_only_attribute_should_raise_exception(
+    register_list, tmp_path, name
+):
+    register_list.append_register(name="command", mode=REGISTER_MODES["wpulse"], description="")
+
+    generator = LinuxSysfsDriverGenerator(register_list, tmp_path, interrupt_notify=[name])
+    with pytest.raises(
+        ValueError, match=f'Interrupt notify attribute "{name}" does not exist or is not readable'
+    ):
+        generator.create()

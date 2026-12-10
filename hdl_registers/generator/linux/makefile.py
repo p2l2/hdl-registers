@@ -28,9 +28,12 @@ class LinuxSysfsMakefileGenerator(RegisterCodeGenerator):
     Native build on the target: ``make``.
 
     Cross build: ``make KDIR=<kernel build dir> ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-``.
+
+    Also works with the ``module`` class of Yocto, which sets ``KERNEL_SRC`` and calls the
+    ``modules_install`` target.
     """
 
-    __version__ = "0.1.0"
+    __version__ = "0.2.0"
 
     SHORT_DESCRIPTION = "Linux sysfs driver Makefile"
 
@@ -59,6 +62,7 @@ class LinuxSysfsMakefileGenerator(RegisterCodeGenerator):
 #   make
 # Cross build:
 #   make KDIR=<kernel build dir> ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+# Yocto ('inherit module') sets KERNEL_SRC and calls 'modules_install'.
 
 ifneq ($(KERNELRELEASE),)
 
@@ -66,15 +70,19 @@ obj-m += {module}.o
 
 else
 
-KDIR ?= /lib/modules/$(shell uname -r)/build
+KERNEL_SRC ?= /lib/modules/$(shell uname -r)/build
+KDIR ?= $(KERNEL_SRC)
 
 all:
 \t$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
+modules_install:
+\t$(MAKE) -C $(KDIR) M=$(CURDIR) modules_install
+
 clean:
 \t$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 
-.PHONY: all clean
+.PHONY: all modules_install clean
 
 endif
 """

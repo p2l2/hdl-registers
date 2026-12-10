@@ -42,10 +42,33 @@ typedef unsigned long long u64;
 
 // ---------------------------------------------------------------------------
 // Device model and sysfs.
+struct kobject
+{
+  int unused;
+};
+
 struct device
 {
+  struct kobject kobj;
   void *driver_data;
 };
+
+static inline const char *dev_name(const struct device *dev)
+{
+  (void)dev;
+  return "stub";
+}
+
+// Records the attributes notified with 'sysfs_notify', separated by spaces.
+static char stub_notified[1024];
+
+static inline void sysfs_notify(struct kobject *kobj, const char *dir, const char *attr)
+{
+  assert(kobj != NULL);
+  assert(strcmp(dir, "regs") == 0);
+  strcat(stub_notified, attr);
+  strcat(stub_notified, " ");
+}
 
 struct attribute
 {
@@ -227,6 +250,39 @@ static inline void *devm_platform_get_and_ioremap_resource(struct platform_devic
 static inline void platform_set_drvdata(struct platform_device *pdev, void *data)
 {
   pdev->dev.driver_data = data;
+}
+
+// ---------------------------------------------------------------------------
+// Interrupts. The interrupt number returned by 'platform_get_irq_optional' is set by the test,
+// the registered handler is stored so that the test can call it.
+typedef enum
+{
+  IRQ_NONE,
+  IRQ_HANDLED,
+} irqreturn_t;
+
+typedef irqreturn_t (*irq_handler_t)(int irq, void *dev_id);
+
+static int stub_irq = -ENXIO;
+static irq_handler_t stub_irq_handler;
+static void *stub_irq_dev_id;
+
+static inline int platform_get_irq_optional(struct platform_device *pdev, unsigned int num)
+{
+  (void)pdev;
+  assert(num == 0);
+  return stub_irq;
+}
+
+static inline int devm_request_irq(struct device *dev, unsigned int irq, irq_handler_t handler,
+                                   unsigned long flags, const char *name, void *dev_id)
+{
+  assert(dev != NULL && name != NULL);
+  assert((int)irq == stub_irq);
+  assert(flags == 0);
+  stub_irq_handler = handler;
+  stub_irq_dev_id = dev_id;
+  return 0;
 }
 
 struct of_device_id

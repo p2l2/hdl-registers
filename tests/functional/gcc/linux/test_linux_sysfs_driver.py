@@ -41,6 +41,7 @@ THIS_DIR = Path(__file__).parent.resolve()
 KERNEL_HEADERS = [
     "bitops",
     "device",
+    "interrupt",
     "io",
     "kernel",
     "mod_devicetable",
@@ -245,8 +246,29 @@ static void test_probe(void)
   assert(hdlr_probe(&pdev) == -EINVAL);
 
   pdev.res.end = pdev.res.start + sizeof(regs) - 1;
+
+  // Error when getting the interrupt.
+  stub_irq = -EIO;
+  assert(hdlr_probe(&pdev) == -EIO);
+
+  // No interrupt in the device tree is fine.
+  stub_irq = -ENXIO;
+  assert(hdlr_probe(&pdev) == 0);
+  assert(stub_irq_handler == NULL);
+
+  stub_irq = 42;
   assert(hdlr_probe(&pdev) == 0);
   assert(dev_get_drvdata(&pdev.dev) != NULL);
+}
+
+static void test_interrupt_notifies_attributes(void)
+{
+  assert(stub_irq_handler != NULL);
+  assert(stub_irq_dev_id == &pdev.dev);
+  assert(strcmp(stub_notified, "") == 0);
+
+  assert(stub_irq_handler(stub_irq, stub_irq_dev_id) == IRQ_HANDLED);
+  assert(strcmp(stub_notified, "status_value irq ") == 0);
 }
 
 static void test_attribute_set(void)
@@ -547,6 +569,7 @@ static void test_constants(void)
 int main(void)
 {
   test_probe();
+  test_interrupt_notifies_attributes();
   test_attribute_set();
   test_raw_register();
   test_read_write_fields();
@@ -568,7 +591,10 @@ def test_generated_driver_in_user_space(tmp_path):
     compatible = "p2l2,test-regs"
 
     LinuxSysfsDriverGenerator(
-        register_list=get_register_list(), output_folder=tmp_path, compatible=compatible
+        register_list=get_register_list(),
+        output_folder=tmp_path,
+        compatible=compatible,
+        interrupt_notify=["status_value", "irq"],
     ).create()
 
     # Redirect all '<linux/...>' includes to the stub header.
@@ -610,8 +636,11 @@ def get_kernel_build_dir() -> Path | None:
 
 
 @pytest.mark.skipif(get_kernel_build_dir() is None, reason="Kernel headers of host not available")
-@pytest.mark.parametrize("use_test_toml", [False, True])
-def test_generated_driver_compiles_as_kernel_module(tmp_path, use_test_toml):
+@pytest.mark.parametrize(
+    ("use_test_toml", "interrupt_notify"),
+    [(False, None), (False, ["status_value", "irq"]), (True, None)],
+)
+def test_generated_driver_compiles_as_kernel_module(tmp_path, use_test_toml, interrupt_notify):
     register_list = (
         from_toml(name="caesar", toml_file=HDL_REGISTERS_TESTS / "regs_test.toml")
         if use_test_toml
@@ -619,7 +648,7 @@ def test_generated_driver_compiles_as_kernel_module(tmp_path, use_test_toml):
     )
 
     driver_file = LinuxSysfsDriverGenerator(
-        register_list=register_list, output_folder=tmp_path
+        register_list=register_list, output_folder=tmp_path, interrupt_notify=interrupt_notify
     ).create()
     LinuxSysfsMakefileGenerator(register_list=register_list, output_folder=tmp_path).create()
 
