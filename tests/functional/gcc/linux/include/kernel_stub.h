@@ -1,0 +1,234 @@
+// -------------------------------------------------------------------------------------------------
+// Copyright (c) Lukas Vik. All rights reserved.
+//
+// This file is part of the hdl-registers project, an HDL register generator fast enough to run
+// in real time.
+// https://hdl-registers.com
+// https://github.com/hdl-registers/hdl-registers
+// -------------------------------------------------------------------------------------------------
+// Minimal user space stand-ins for the Linux kernel APIs used by the code from
+// 'LinuxSysfsDriverGenerator'.
+// Makes it possible to compile the generated driver with a plain host compiler and test the
+// show/store logic against a register file in RAM.
+// All the '<linux/...>' headers included by the generated driver are redirected to this file.
+// -------------------------------------------------------------------------------------------------
+
+#ifndef KERNEL_STUB_H
+#define KERNEL_STUB_H
+
+#include <assert.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef int32_t s32;
+typedef int64_t s64;
+
+#define __iomem
+#define GFP_KERNEL 0
+
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+
+// ---------------------------------------------------------------------------
+// Device model and sysfs.
+struct device
+{
+  void *driver_data;
+};
+
+struct attribute
+{
+  const char *name;
+  unsigned short mode;
+};
+
+struct device_attribute
+{
+  struct attribute attr;
+  ssize_t (*show)(struct device *dev, struct device_attribute *attr, char *buf);
+  ssize_t (*store)(struct device *dev, struct device_attribute *attr, const char *buf,
+                   size_t count);
+};
+
+struct attribute_group
+{
+  const char *name;
+  struct attribute **attrs;
+};
+
+static inline void *dev_get_drvdata(struct device *dev)
+{
+  return dev->driver_data;
+}
+
+#define sysfs_emit(buf, ...) sprintf(buf, __VA_ARGS__)
+#define dev_err(dev, ...) ((void)(dev))
+
+// ---------------------------------------------------------------------------
+// Locking. Checks that lock/unlock calls are balanced.
+struct mutex
+{
+  int locked;
+};
+
+static inline void mutex_init(struct mutex *lock)
+{
+  lock->locked = 0;
+}
+
+static inline void mutex_lock(struct mutex *lock)
+{
+  assert(!lock->locked);
+  lock->locked = 1;
+}
+
+static inline void mutex_unlock(struct mutex *lock)
+{
+  assert(lock->locked);
+  lock->locked = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Register access. Counts accesses so that tests can check for unwanted bus traffic.
+static int stub_num_reads = 0;
+static int stub_num_writes = 0;
+
+static inline u32 ioread32(const void *addr)
+{
+  stub_num_reads++;
+  return *(const volatile u32 *)addr;
+}
+
+static inline void iowrite32(u32 value, void *addr)
+{
+  stub_num_writes++;
+  *(volatile u32 *)addr = value;
+}
+
+// ---------------------------------------------------------------------------
+// Helpers.
+static inline s32 sign_extend32(u32 value, int index)
+{
+  u8 shift = 31 - index;
+  return (s32)(value << shift) >> shift;
+}
+
+// Like the kernel functions: Accept one trailing newline, nothing else.
+static inline int stub_check_end(const char *end)
+{
+  if (*end == '\n')
+    end++;
+  return *end == '\0' ? 0 : -EINVAL;
+}
+
+static inline int kstrtos64(const char *s, unsigned int base, s64 *res)
+{
+  char *end;
+  long long value;
+
+  if (*s == '\0' || *s == '\n')
+    return -EINVAL;
+  errno = 0;
+  value = strtoll(s, &end, (int)base);
+  if (stub_check_end(end))
+    return -EINVAL;
+  if (errno == ERANGE)
+    return -ERANGE;
+  *res = value;
+  return 0;
+}
+
+static inline int kstrtou32(const char *s, unsigned int base, u32 *res)
+{
+  char *end;
+  unsigned long long value;
+
+  if (*s == '\0' || *s == '\n' || *s == '-')
+    return -EINVAL;
+  errno = 0;
+  value = strtoull(s, &end, (int)base);
+  if (stub_check_end(end))
+    return -EINVAL;
+  if (errno == ERANGE || value > UINT32_MAX)
+    return -ERANGE;
+  *res = (u32)value;
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Platform device.
+struct resource
+{
+  size_t start;
+  size_t end;
+};
+
+static inline size_t resource_size(const struct resource *res)
+{
+  return res->end - res->start + 1;
+}
+
+struct platform_device
+{
+  struct device dev;
+  // Stand-in for the memory-mapped register space.
+  void *regs;
+  struct resource res;
+};
+
+#define MAX_ERRNO 4095
+#define IS_ERR(ptr) ((uintptr_t)(ptr) >= (uintptr_t)-MAX_ERRNO)
+#define PTR_ERR(ptr) ((long)(intptr_t)(ptr))
+
+static inline void *devm_kzalloc(struct device *dev, size_t size, int flags)
+{
+  (void)dev;
+  (void)flags;
+  return calloc(1, size);
+}
+
+static inline void *devm_platform_get_and_ioremap_resource(struct platform_device *pdev,
+                                                           unsigned int index,
+                                                           struct resource **res)
+{
+  assert(index == 0);
+  *res = &pdev->res;
+  return pdev->regs;
+}
+
+static inline void platform_set_drvdata(struct platform_device *pdev, void *data)
+{
+  pdev->dev.driver_data = data;
+}
+
+struct of_device_id
+{
+  const char *compatible;
+};
+
+struct platform_driver
+{
+  int (*probe)(struct platform_device *pdev);
+  struct
+  {
+    const char *name;
+    const struct of_device_id *of_match_table;
+    const struct attribute_group **dev_groups;
+  } driver;
+};
+
+#define MODULE_DEVICE_TABLE(type, name)
+#define module_platform_driver(driver) \
+  static struct platform_driver *stub_driver __attribute__((unused)) = &driver
+#define MODULE_DESCRIPTION(text)
+#define MODULE_LICENSE(text)
+
+#endif // KERNEL_STUB_H
