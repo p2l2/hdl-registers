@@ -118,6 +118,7 @@ def test_no_checked_in_files_have_too_long_lines():
         HDL_REGISTERS_DOC / "sphinx" / "rst" / "generator" / "generator_c.rst",
         HDL_REGISTERS_DOC / "sphinx" / "rst" / "generator" / "generator_cpp.rst",
         HDL_REGISTERS_DOC / "sphinx" / "rst" / "generator" / "generator_html.rst",
+        HDL_REGISTERS_DOC / "sphinx" / "rst" / "generator" / "generator_linux.rst",
         HDL_REGISTERS_DOC / "sphinx" / "rst" / "generator" / "generator_python.rst",
         HDL_REGISTERS_DOC / "sphinx" / "rst" / "generator" / "generator_systemverilog.rst",
         HDL_REGISTERS_DOC / "sphinx" / "rst" / "generator" / "generator_vhdl.rst",

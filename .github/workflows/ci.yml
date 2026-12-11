@@ -80,6 +80,14 @@ jobs:
       if: matrix.os == 'ubuntu-24.04' && matrix.py == '3.15'
       uses: veryl-lang/setup-verilator@7464f6aacf42efab9a92b9138e9ce16ff1135f69 # v2.0.0
 
+    # For the functional tests of the Linux generators: building the generated driver as kernel
+    # module, and compiling the generated device tree node.
+    - name: Install Linux kernel headers and device tree compiler
+      if: matrix.os == 'ubuntu-24.04' && matrix.py == '3.15'
+      run: |
+        sudo apt-get update
+        sudo apt-get install --yes device-tree-compiler linux-headers-$(uname -r)
+
     - name: Install further Python packages
       if: matrix.os == 'ubuntu-24.04' && matrix.py == '3.15'
       run: |
